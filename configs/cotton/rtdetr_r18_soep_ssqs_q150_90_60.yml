@@ -1,0 +1,10 @@
+__include__: [
+  './rtdetr_r18_soep.yml',
+]
+
+output_dir: ./outputs/cotton/r18_soep_ssqs_q150_90_60
+
+RTDETRTransformerv2:
+  query_select_method: ssqs
+  query_level_quotas: [150, 90, 60]
+  learn_query_content: False

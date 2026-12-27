@@ -1,0 +1,11 @@
+__include__: [
+  './vd_r18_baseline.yml',
+]
+
+output_dir: ./outputs/visdrone/vd_r18_ssqs_q210_75_15_s0
+save_epochs: []
+
+RTDETRTransformerv2:
+  query_select_method: ssqs
+  query_level_quotas: [210, 75, 15]
+  learn_query_content: False

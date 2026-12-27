@@ -1,0 +1,35 @@
+__include__: [
+  './include/visdrone_dataset.yml',
+  './include/runtime.yml',
+  './include/visdrone_dataloader.yml',
+  './include/visdrone_optimizer.yml',
+  './include/rtdetrv2_r50vd.yml',
+]
+
+output_dir: ./outputs/visdrone/vd_r18_s0
+save_epochs: []
+
+PResNet:
+  depth: 18
+  variant: d
+  freeze_at: -1
+  return_idx: [1, 2, 3]
+  freeze_norm: False
+  pretrained: False
+
+HybridEncoder:
+  in_channels: [128, 256, 512]
+  feat_strides: [8, 16, 32]
+  hidden_dim: 256
+  expansion: 0.5
+  version: v1
+  use_soep: False
+
+RTDETRTransformerv2:
+  num_layers: 3
+  num_queries: 300
+  num_points: [4, 4, 4]
+  cross_attn_method: default
+  query_select_method: default
+  query_level_quotas: ~
+  learn_query_content: False

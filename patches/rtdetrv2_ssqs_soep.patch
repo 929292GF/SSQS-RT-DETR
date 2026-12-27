@@ -1,0 +1,609 @@
+diff --git a/rtdetrv2_pytorch/src/data/dataset/coco_utils.py b/rtdetrv2_pytorch/src/data/dataset/coco_utils.py
+index be2b915..9e00588 100644
+--- a/rtdetrv2_pytorch/src/data/dataset/coco_utils.py
++++ b/rtdetrv2_pytorch/src/data/dataset/coco_utils.py
+@@ -188,7 +188,14 @@ def get_coco_api_from_dataset(dataset):
+         if isinstance(dataset, torch.utils.data.Subset):
+             dataset = dataset.dataset
+     if isinstance(dataset, torchvision.datasets.CocoDetection):
+-        return dataset.coco
++        if isinstance(dataset.coco, COCO):
++            return dataset.coco
++        if hasattr(dataset, 'ann_file') and dataset.ann_file:
++            return COCO(dataset.ann_file)
++        coco_ds = COCO()
++        coco_ds.dataset = dataset.coco.dataset
++        coco_ds.createIndex()
++        return coco_ds
+     return convert_to_coco_api(dataset)
+ 
+ 
+diff --git a/rtdetrv2_pytorch/src/data/transforms/_transforms.py b/rtdetrv2_pytorch/src/data/transforms/_transforms.py
+index 4c5ae40..32791d7 100644
+--- a/rtdetrv2_pytorch/src/data/transforms/_transforms.py
++++ b/rtdetrv2_pytorch/src/data/transforms/_transforms.py
+@@ -93,6 +93,12 @@ class RandomIoUCrop(T.RandomIoUCrop):
+     def __call__(self, *inputs: Any) -> Any:
+         if torch.rand(1) >= self.p:
+             return inputs if len(inputs) > 1 else inputs[0]
++        # Safe pass-through for pure-background negative images with zero ground-truth boxes
++        sample = inputs[0] if len(inputs) == 1 else inputs
++        if isinstance(sample, (tuple, list)) and len(sample) >= 2 and isinstance(sample[1], dict):
++            boxes = sample[1].get('boxes', None)
++            if boxes is not None and boxes.numel() == 0:
++                return sample
+ 
+         return super().forward(*inputs)
+ 
+diff --git a/rtdetrv2_pytorch/src/solver/_solver.py b/rtdetrv2_pytorch/src/solver/_solver.py
+index 51e9bef..b7884f7 100644
+--- a/rtdetrv2_pytorch/src/solver/_solver.py
++++ b/rtdetrv2_pytorch/src/solver/_solver.py
+@@ -168,13 +168,28 @@ class BaseSolver(object):
+ 
+     @staticmethod
+     def _matched_state(state: Dict[str, torch.Tensor], params: Dict[str, torch.Tensor]):
++        # Transparently remap RT-DETR v1 sequential naming to v2 OrderedDict naming when loading v1 weights
++        remapped_params = dict(params)
++        for k, v in params.items():
++            alt = k
++            alt = alt.replace('decoder.enc_output.0.', 'decoder.enc_output.proj.')
++            alt = alt.replace('decoder.enc_output.1.', 'decoder.enc_output.norm.')
++            if alt != k and alt not in remapped_params:
++                remapped_params[alt] = v
++            if 'encoder.input_proj.' in k:
++                for idx_s, name_s in (('.0.', '.conv.'), ('.1.', '.norm.')):
++                    if idx_s in k:
++                        alt2 = k.replace(idx_s, name_s)
++                        if alt2 not in remapped_params:
++                            remapped_params[alt2] = v
++
+         missed_list = []
+         unmatched_list = []
+         matched_state = {}
+         for k, v in state.items():
+-            if k in params:
+-                if v.shape == params[k].shape:
+-                    matched_state[k] = params[k]
++            if k in remapped_params:
++                if v.shape == remapped_params[k].shape:
++                    matched_state[k] = remapped_params[k]
+                 else:
+                     unmatched_list.append(k)
+             else:
+diff --git a/rtdetrv2_pytorch/src/solver/det_engine.py b/rtdetrv2_pytorch/src/solver/det_engine.py
+index 441ef39..b8e4145 100644
+--- a/rtdetrv2_pytorch/src/solver/det_engine.py
++++ b/rtdetrv2_pytorch/src/solver/det_engine.py
+@@ -42,10 +42,10 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
+         metas = dict(epoch=epoch, step=i, global_step=global_step)
+ 
+         if scaler is not None:
+-            with torch.autocast(device_type=str(device), cache_enabled=True):
++            with torch.autocast(device_type=device.type, cache_enabled=True):
+                 outputs = model(samples, targets=targets)
+             
+-            with torch.autocast(device_type=str(device), enabled=False):
++            with torch.autocast(device_type=device.type, enabled=False):
+                 loss_dict = criterion(outputs, targets, **metas)
+ 
+             loss = sum(loss_dict.values())
+diff --git a/rtdetrv2_pytorch/src/solver/det_solver.py b/rtdetrv2_pytorch/src/solver/det_solver.py
+index af81989..11f53f3 100644
+--- a/rtdetrv2_pytorch/src/solver/det_solver.py
++++ b/rtdetrv2_pytorch/src/solver/det_solver.py
+@@ -57,9 +57,12 @@ class DetSolver(BaseSolver):
+ 
+             if self.output_dir:
+                 checkpoint_paths = [self.output_dir / 'last.pth']
+-                # extra checkpoint before LR drop and every 100 epochs
++                # extra checkpoint before LR drop and every checkpoint_freq epochs
+                 if (epoch + 1) % args.checkpoint_freq == 0:
+                     checkpoint_paths.append(self.output_dir / f'checkpoint{epoch:04}.pth')
++                save_epochs = set(self.cfg.yaml_cfg.get('save_epochs', []) or [])
++                if (epoch + 1) in save_epochs:
++                    checkpoint_paths.append(self.output_dir / f'checkpoint_ep{epoch + 1:03d}.pth')
+                 for checkpoint_path in checkpoint_paths:
+                     dist_utils.save_on_master(self.state_dict(), checkpoint_path)
+ 
+diff --git a/rtdetrv2_pytorch/src/zoo/rtdetr/hybrid_encoder.py b/rtdetrv2_pytorch/src/zoo/rtdetr/hybrid_encoder.py
+index 53bf925..2c1dd3c 100644
+--- a/rtdetrv2_pytorch/src/zoo/rtdetr/hybrid_encoder.py
++++ b/rtdetrv2_pytorch/src/zoo/rtdetr/hybrid_encoder.py
+@@ -198,7 +198,12 @@ class HybridEncoder(nn.Module):
+                  depth_mult=1.0,
+                  act='silu',
+                  eval_spatial_size=None, 
+-                 version='v2'):
++                 version='v2',
++                 use_soep=False,
++                 soep_s2_channels=64,
++                 soep_spd_channels=128,
++                 soep_t4_channels=128,
++                 soep_e=0.25):
+         super().__init__()
+         self.in_channels = in_channels
+         self.feat_strides = feat_strides
+@@ -209,10 +214,18 @@ class HybridEncoder(nn.Module):
+         self.eval_spatial_size = eval_spatial_size        
+         self.out_channels = [hidden_dim for _ in range(len(in_channels))]
+         self.out_strides = feat_strides
++        self.use_soep = use_soep
++        self.soep_s2_channels = soep_s2_channels
++        self.soep_spd_channels = soep_spd_channels
++        self.soep_t4_channels = soep_t4_channels
+         
+         # channel projection
+         self.input_proj = nn.ModuleList()
+-        for in_channel in in_channels:
++        for idx, in_channel in enumerate(in_channels):
++            if self.use_soep and idx == 0:
++                # SOEP feeds raw S3 directly into the high-resolution CSPOmniKernel branch
++                self.input_proj.append(nn.Identity())
++                continue
+             if version == 'v1':
+                 proj = nn.Sequential(
+                     nn.Conv2d(in_channel, hidden_dim, kernel_size=1, bias=False),
+@@ -242,21 +255,39 @@ class HybridEncoder(nn.Module):
+         # top-down fpn
+         self.lateral_convs = nn.ModuleList()
+         self.fpn_blocks = nn.ModuleList()
+-        for _ in range(len(in_channels) - 1, 0, -1):
++        if self.use_soep:
++            from .soep_modules import SPDConv, CSPOmniKernel
++            assert len(in_channels) == 3, 'SOEP requires 3 encoder levels [S3, S4, S5] plus S2'
++            # Level 0 (top-down S5 -> S4 -> T4)
+             self.lateral_convs.append(ConvNormLayer(hidden_dim, hidden_dim, 1, 1, act=act))
+             self.fpn_blocks.append(
+                 CSPRepLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion)
+             )
++            # Level 1 (SOEP high-resolution branch: T4 -> 128 + SPD(S2)->128 + S3 -> CSPOmniKernel -> F3)
++            self.lateral_convs.append(ConvNormLayer(hidden_dim, soep_t4_channels, 1, 1, act=act))
++            self.soep_spd = SPDConv(soep_s2_channels, soep_spd_channels, act=act)
++            soep_concat_ch = soep_spd_channels + soep_t4_channels + in_channels[0]
++            self.soep_omni = CSPOmniKernel(soep_concat_ch, e=soep_e, act=act)
++            self.fpn_blocks.append(
++                CSPRepLayer(soep_concat_ch, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion)
++            )
++        else:
++            for _ in range(len(in_channels) - 1, 0, -1):
++                self.lateral_convs.append(ConvNormLayer(hidden_dim, hidden_dim, 1, 1, act=act))
++                self.fpn_blocks.append(
++                    CSPRepLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion)
++                )
+ 
+         # bottom-up pan
+         self.downsample_convs = nn.ModuleList()
+         self.pan_blocks = nn.ModuleList()
+-        for _ in range(len(in_channels) - 1):
++        for idx in range(len(in_channels) - 1):
+             self.downsample_convs.append(
+                 ConvNormLayer(hidden_dim, hidden_dim, 3, 2, act=act)
+             )
++            pan_in_ch = (hidden_dim + soep_t4_channels) if (self.use_soep and idx == 0) else (hidden_dim * 2)
+             self.pan_blocks.append(
+-                CSPRepLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion)
++                CSPRepLayer(pan_in_ch, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion)
+             )
+ 
+         self._reset_parameters()
+@@ -293,8 +324,17 @@ class HybridEncoder(nn.Module):
+         return torch.concat([out_h.sin(), out_h.cos(), out_w.sin(), out_w.cos()], dim=1)[None, :, :]
+ 
+     def forward(self, feats):
+-        assert len(feats) == len(self.in_channels)
+-        proj_feats = [self.input_proj[i](feat) for i, feat in enumerate(feats)]
++        if self.use_soep:
++            assert len(feats) == len(self.in_channels) + 1, \
++                f'SOEP expects [S2, S3, S4, S5] ({len(self.in_channels) + 1} feats), got {len(feats)}'
++            s2_feat = feats[0]
++            raw_s3_feat = feats[1]
++            feats_345 = feats[1:]
++        else:
++            assert len(feats) == len(self.in_channels)
++            feats_345 = feats
++
++        proj_feats = [self.input_proj[i](feat) for i, feat in enumerate(feats_345)]
+         
+         # encoder
+         if self.num_encoder_layers > 0:
+@@ -312,13 +352,35 @@ class HybridEncoder(nn.Module):
+                 proj_feats[enc_ind] = memory.permute(0, 2, 1).reshape(-1, self.hidden_dim, h, w).contiguous()
+ 
+         # broadcasting and fusion
++        if self.use_soep:
++            # S5 -> lateral -> upsample + S4 -> T4
++            feat_s5 = self.lateral_convs[0](proj_feats[2])
++            up_s5 = F.interpolate(feat_s5, size=proj_feats[1].shape[-2:], mode='nearest')
++            t4 = self.fpn_blocks[0](torch.concat([up_s5, proj_feats[1]], dim=1))
++
++            # T4 -> lateral(128) -> upsample + SPD(S2) + raw S3 -> CSPOmniKernel -> F3
++            t4_lat = self.lateral_convs[1](t4)
++            up_t4 = F.interpolate(t4_lat, size=raw_s3_feat.shape[-2:], mode='nearest')
++            spd_s2 = self.soep_spd(s2_feat)
++            if spd_s2.shape[-2:] != raw_s3_feat.shape[-2:]:
++                spd_s2 = F.interpolate(spd_s2, size=raw_s3_feat.shape[-2:], mode='nearest')
++            soep_fused = self.soep_omni(torch.concat([spd_s2, up_t4, raw_s3_feat], dim=1))
++            f3 = self.fpn_blocks[1](soep_fused)
++
++            # Bottom-up PAN: F3 -> F4 -> F5
++            down_f3 = self.downsample_convs[0](f3)
++            f4 = self.pan_blocks[0](torch.concat([down_f3, t4_lat], dim=1))
++            down_f4 = self.downsample_convs[1](f4)
++            f5 = self.pan_blocks[1](torch.concat([down_f4, feat_s5], dim=1))
++            return [f3, f4, f5]
++
+         inner_outs = [proj_feats[-1]]
+         for idx in range(len(self.in_channels) - 1, 0, -1):
+             feat_heigh = inner_outs[0]
+             feat_low = proj_feats[idx - 1]
+             feat_heigh = self.lateral_convs[len(self.in_channels) - 1 - idx](feat_heigh)
+-            inner_outs[0] = feat_heigh
+-            upsample_feat = F.interpolate(feat_heigh, scale_factor=2., mode='nearest')
++            inner_outs[0] = feat_high = feat_heigh
++            upsample_feat = F.interpolate(feat_high, scale_factor=2., mode='nearest')
+             inner_out = self.fpn_blocks[len(self.in_channels)-1-idx](torch.concat([upsample_feat, feat_low], dim=1))
+             inner_outs.insert(0, inner_out)
+ 
+diff --git a/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_criterion.py b/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_criterion.py
+index c69e368..424a237 100644
+--- a/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_criterion.py
++++ b/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_criterion.py
+@@ -216,6 +216,24 @@ class RTDETRCriterionv2(nn.Module):
+             if class_agnostic:
+                 self.num_classes = orig_num_classes
+ 
++        # Auxiliary quality-aware candidate supervision (for quality_ssqs)
++        if 'enc_quality_logits' in outputs and 'enc_candidate_boxes' in outputs:
++            q_logits = outputs['enc_quality_logits']
++            cand_boxes = outputs['enc_candidate_boxes'].detach()
++            q_loss_w = float(outputs.get('quality_loss_weight', 1.0))
++            q_pos_w = float(outputs.get('quality_pos_weight', 10.0))
++            q_targets = torch.zeros_like(q_logits)
++            for b_idx, t in enumerate(targets):
++                if len(t['boxes']) > 0:
++                    ious, _ = box_iou(
++                        box_cxcywh_to_xyxy(cand_boxes[b_idx]),
++                        box_cxcywh_to_xyxy(t['boxes']),
++                    )
++                    q_targets[b_idx] = ious.max(dim=1).values.clamp(0.0, 1.0)
++            q_weights = 1.0 + (q_pos_w - 1.0) * q_targets.gt(0).to(q_logits.dtype)
++            q_bce = F.binary_cross_entropy_with_logits(q_logits, q_targets, reduction='none')
++            losses['loss_query_quality'] = q_loss_w * (q_bce * q_weights).mean()
++
+         return losses
+ 
+     def get_loss_meta_info(self, loss, outputs, targets, indices):
+diff --git a/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_decoder.py b/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_decoder.py
+index 7c0427c..e2f7f7d 100644
+--- a/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_decoder.py
++++ b/rtdetrv2_pytorch/src/zoo/rtdetr/rtdetrv2_decoder.py
+@@ -310,7 +310,12 @@ class RTDETRTransformerv2(nn.Module):
+                  eps=1e-2, 
+                  aux_loss=True, 
+                  cross_attn_method='default', 
+-                 query_select_method='default'):
++                 query_select_method='default',
++                 query_level_quotas=None,
++                 eval_query_select_method=None,
++                 query_quality_weight=1.0,
++                 quality_loss_weight=1.0,
++                 quality_pos_weight=10.0):
+         super().__init__()
+         assert len(feat_channels) <= num_levels
+         assert len(feat_strides) == len(feat_channels)
+@@ -329,10 +334,32 @@ class RTDETRTransformerv2(nn.Module):
+         self.eval_spatial_size = eval_spatial_size
+         self.aux_loss = aux_loss
+ 
+-        assert query_select_method in ('default', 'one2many', 'agnostic'), ''
++        assert query_select_method in ('default', 'one2many', 'agnostic', 'ssqs', 'quality_ssqs'), \
++            f'Unsupported query_select_method: {query_select_method}'
+         assert cross_attn_method in ('default', 'discrete'), ''
+         self.cross_attn_method = cross_attn_method
+         self.query_select_method = query_select_method
++        self.eval_query_select_method = eval_query_select_method
++        self.query_quality_weight = float(query_quality_weight)
++        self.quality_loss_weight = float(quality_loss_weight)
++        self.quality_pos_weight = float(quality_pos_weight)
++        self.record_query_stats = False
++        self.last_query_stats = None
++
++        if query_level_quotas is not None:
++            quotas = [int(q) for q in query_level_quotas]
++            assert len(quotas) == num_levels, f'Expected {num_levels} quotas, got {len(quotas)}'
++            assert sum(quotas) == num_queries, f'Quotas {quotas} must sum to num_queries={num_queries}'
++            assert min(quotas) > 0, f'All quotas must be positive: {quotas}'
++            self.query_level_quotas = quotas
++        elif query_select_method in ('ssqs', 'quality_ssqs'):
++            # Default (150, 90, 60) scaled to num_queries if num_levels == 3
++            ratios = [0.5, 0.3, 0.2] if num_levels == 3 else [1.0 / num_levels] * num_levels
++            quotas = [int(num_queries * r) for r in ratios]
++            quotas[-1] = num_queries - sum(quotas[:-1])
++            self.query_level_quotas = quotas
++        else:
++            self.query_level_quotas = None
+ 
+         # backbone feature projection
+         self._build_input_proj_layer(feat_channels)
+@@ -372,6 +399,11 @@ class RTDETRTransformerv2(nn.Module):
+ 
+         self.enc_bbox_head = MLP(hidden_dim, hidden_dim, 4, 3)
+ 
++        if query_select_method == 'quality_ssqs':
++            self.enc_quality_head = nn.Linear(hidden_dim, 1)
++        else:
++            self.enc_quality_head = None
++
+         # decoder head
+         self.dec_score_head = nn.ModuleList([
+             nn.Linear(hidden_dim, num_classes) for _ in range(num_layers)
+@@ -393,6 +425,9 @@ class RTDETRTransformerv2(nn.Module):
+         init.constant_(self.enc_score_head.bias, bias)
+         init.constant_(self.enc_bbox_head.layers[-1].weight, 0)
+         init.constant_(self.enc_bbox_head.layers[-1].bias, 0)
++        if self.enc_quality_head is not None:
++            init.constant_(self.enc_quality_head.weight, 0)
++            init.constant_(self.enc_quality_head.bias, -2.0)
+ 
+         for _cls, _reg in zip(self.dec_score_head, self.dec_bbox_head):
+             init.constant_(_cls.bias, bias)
+@@ -500,10 +535,25 @@ class RTDETRTransformerv2(nn.Module):
+         output_memory :torch.Tensor = self.enc_output(memory)
+         enc_outputs_logits :torch.Tensor = self.enc_score_head(output_memory)
+         enc_outputs_coord_unact :torch.Tensor = self.enc_bbox_head(output_memory) + anchors
++        quality_logits = self.enc_quality_head(output_memory).squeeze(-1) if self.enc_quality_head is not None else None
+ 
+         enc_topk_bboxes_list, enc_topk_logits_list = [], []
+         enc_topk_memory, enc_topk_logits, enc_topk_bbox_unact = \
+-            self._select_topk(output_memory, enc_outputs_logits, enc_outputs_coord_unact, self.num_queries)
++            self._select_topk(
++                output_memory,
++                enc_outputs_logits,
++                enc_outputs_coord_unact,
++                self.num_queries,
++                spatial_shapes=spatial_shapes,
++                quality_logits=quality_logits,
++            )
++
++        enc_aux_extra = {}
++        if self.training and quality_logits is not None:
++            enc_aux_extra['enc_quality_logits'] = quality_logits
++            enc_aux_extra['enc_candidate_boxes'] = F.sigmoid(enc_outputs_coord_unact)
++            enc_aux_extra['quality_loss_weight'] = self.quality_loss_weight
++            enc_aux_extra['quality_pos_weight'] = self.quality_pos_weight
+             
+         if self.training:
+             enc_topk_bboxes = F.sigmoid(enc_topk_bbox_unact)
+@@ -524,18 +574,52 @@ class RTDETRTransformerv2(nn.Module):
+             enc_topk_bbox_unact = torch.concat([denoising_bbox_unact, enc_topk_bbox_unact], dim=1)
+             content = torch.concat([denoising_logits, content], dim=1)
+         
+-        return content, enc_topk_bbox_unact, enc_topk_bboxes_list, enc_topk_logits_list
++        return content, enc_topk_bbox_unact, enc_topk_bboxes_list, enc_topk_logits_list, enc_aux_extra
++
++    def _select_topk(
++        self,
++        memory: torch.Tensor,
++        outputs_logits: torch.Tensor,
++        outputs_coords_unact: torch.Tensor,
++        topk: int,
++        spatial_shapes=None,
++        quality_logits: torch.Tensor = None,
++    ):
++        active_method = self.query_select_method
++        if (not self.training) and (self.eval_query_select_method is not None):
++            active_method = self.eval_query_select_method
+ 
+-    def _select_topk(self, memory: torch.Tensor, outputs_logits: torch.Tensor, outputs_coords_unact: torch.Tensor, topk: int):
+-        if self.query_select_method == 'default':
++        if active_method == 'default':
+             _, topk_ind = torch.topk(outputs_logits.max(-1).values, topk, dim=-1)
+ 
+-        elif self.query_select_method == 'one2many':
++        elif active_method == 'one2many':
+             _, topk_ind = torch.topk(outputs_logits.flatten(1), topk, dim=-1)
+             topk_ind = topk_ind // self.num_classes
+ 
+-        elif self.query_select_method == 'agnostic':
++        elif active_method == 'agnostic':
+             _, topk_ind = torch.topk(outputs_logits.squeeze(-1), topk, dim=-1)
++
++        elif active_method in ('ssqs', 'quality_ssqs'):
++            assert spatial_shapes is not None, 'SSQS requires spatial_shapes'
++            quotas = self.query_level_quotas
++            if quotas is None:
++                ratios = [0.5, 0.3, 0.2] if len(spatial_shapes) == 3 else [1.0 / len(spatial_shapes)] * len(spatial_shapes)
++                quotas = [int(topk * r) for r in ratios]
++                quotas[-1] = topk - sum(quotas[:-1])
++            level_sizes = [int(h * w) for h, w in spatial_shapes]
++            ranking_scores = outputs_logits.max(-1).values
++            if active_method == 'quality_ssqs' and quality_logits is not None:
++                ranking_scores = ranking_scores + self.query_quality_weight * quality_logits
++            level_scores = ranking_scores.split(level_sizes, dim=1)
++            selected_indices = []
++            offset = 0
++            for lvl_score, q in zip(level_scores, quotas):
++                _, lvl_ind = torch.topk(lvl_score, q, dim=1)
++                selected_indices.append(lvl_ind + offset)
++                offset += lvl_score.shape[1]
++            topk_ind = torch.cat(selected_indices, dim=1)
++        else:
++            raise ValueError(f'Unknown query selection method: {active_method}')
+         
+         topk_ind: torch.Tensor
+ 
+@@ -548,6 +632,28 @@ class RTDETRTransformerv2(nn.Module):
+         topk_memory = memory.gather(dim=1, \
+             index=topk_ind.unsqueeze(-1).repeat(1, 1, memory.shape[-1]))
+ 
++        if self.record_query_stats and spatial_shapes is not None:
++            level_sizes = [int(h * w) for h, w in spatial_shapes]
++            boundaries = []
++            acc = 0
++            for sz in level_sizes:
++                boundaries.append((acc, acc + sz))
++                acc += sz
++            level_counts = []
++            for lo, hi in boundaries:
++                cnt = ((topk_ind >= lo) & (topk_ind < hi)).sum(dim=1).detach().cpu()
++                level_counts.append(cnt)
++            self.last_query_stats = {
++                'active_method': active_method,
++                'spatial_shapes': [list(s) for s in spatial_shapes],
++                'level_counts': torch.stack(level_counts, dim=1),  # [B, num_levels]
++                'selected_indices': topk_ind.detach().cpu(),
++                'selected_bboxes': F.sigmoid(topk_coords).detach().cpu(),
++                'all_candidate_bboxes': F.sigmoid(outputs_coords_unact).detach().cpu(),
++                'all_candidate_scores': outputs_logits.max(-1).values.detach().cpu(),
++                'quality_logits': quality_logits.detach().cpu() if quality_logits is not None else None,
++            }
++
+         return topk_memory, topk_logits, topk_coords
+ 
+ 
+@@ -568,7 +674,7 @@ class RTDETRTransformerv2(nn.Module):
+         else:
+             denoising_logits, denoising_bbox_unact, attn_mask, dn_meta = None, None, None, None
+ 
+-        init_ref_contents, init_ref_points_unact, enc_topk_bboxes_list, enc_topk_logits_list = \
++        init_ref_contents, init_ref_points_unact, enc_topk_bboxes_list, enc_topk_logits_list, enc_aux_extra = \
+             self._get_decoder_input(memory, spatial_shapes, denoising_logits, denoising_bbox_unact)
+ 
+         # decoder
+@@ -597,6 +703,9 @@ class RTDETRTransformerv2(nn.Module):
+                 out['dn_aux_outputs'] = self._set_aux_loss(dn_out_logits, dn_out_bboxes)
+                 out['dn_meta'] = dn_meta
+ 
++        if self.training and enc_aux_extra:
++            out.update(enc_aux_extra)
++
+         return out
+ 
+ 
+diff --git a/rtdetrv2_pytorch/src/zoo/rtdetr/soep_modules.py b/rtdetrv2_pytorch/src/zoo/rtdetr/soep_modules.py
+new file mode 100644
+--- /dev/null
++++ b/rtdetrv2_pytorch/src/zoo/rtdetr/soep_modules.py
+@@ -0,0 +1,121 @@
++"""SOEP (Small Object Enhancement Pyramid) modules for RT-DETR.
++
++Clean PyTorch implementation of SPDConv and CSPOmniKernel (with FP32 cuFFT guard
++for safe AMP training at arbitrary non-power-of-two spatial resolutions such as 80x80).
++"""
++
++import torch
++import torch.nn as nn
++
++from .hybrid_encoder import ConvNormLayer
++
++__all__ = ['SPDConv', 'FGM', 'OmniKernel', 'CSPOmniKernel']
++
++
++class SPDConv(nn.Module):
++    """Space-to-Depth convolution: downsamples 2x spatially while preserving fine-grained details."""
++
++    def __init__(self, in_channels: int, out_channels: int, act: str = 'silu'):
++        super().__init__()
++        self.conv = ConvNormLayer(in_channels * 4, out_channels, kernel_size=3, stride=1, act=act)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        # Handle odd spatial dimensions gracefully if encountered during multi-scale training
++        h, w = x.shape[-2:]
++        if h % 2 != 0 or w % 2 != 0:
++            x = nn.functional.pad(x, (0, w % 2, 0, h % 2))
++        x = torch.cat(
++            [
++                x[..., ::2, ::2],
++                x[..., 1::2, ::2],
++                x[..., ::2, 1::2],
++                x[..., 1::2, 1::2],
++            ],
++            dim=1,
++        )
++        return self.conv(x)
++
++
++class FGM(nn.Module):
++    """Frequency Gating Module from Omni-Kernel Network (AAAI 2024)."""
++
++    def __init__(self, dim: int) -> None:
++        super().__init__()
++        self.dwconv1 = nn.Conv2d(dim, dim, kernel_size=1, stride=1, padding=0, groups=1)
++        self.dwconv2 = nn.Conv2d(dim, dim, kernel_size=1, stride=1, padding=0, groups=1)
++        self.alpha = nn.Parameter(torch.zeros(dim, 1, 1))
++        self.beta = nn.Parameter(torch.ones(dim, 1, 1))
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        orig_dtype = x.dtype
++        x1 = self.dwconv1(x)
++        x2 = self.dwconv2(x)
++        with torch.amp.autocast(device_type=x.device.type, enabled=False):
++            x1_f = x1.float()
++            x2_fft = torch.fft.fft2(x2.float(), norm='backward')
++            out = torch.fft.ifft2(x1_f * x2_fft, dim=(-2, -1), norm='backward')
++            out = torch.abs(out).to(orig_dtype)
++        return out * self.alpha + x * self.beta
++
++
++class OmniKernel(nn.Module):
++    """Multi-branch large-kernel + frequency-spatial attention block from Omni-Kernel Network."""
++
++    def __init__(self, dim: int, kernel_size: int = 31) -> None:
++        super().__init__()
++        pad = kernel_size // 2
++        self.in_conv = nn.Sequential(
++            nn.Conv2d(dim, dim, kernel_size=1, padding=0, stride=1),
++            nn.GELU(),
++        )
++        self.out_conv = nn.Conv2d(dim, dim, kernel_size=1, padding=0, stride=1)
++        self.dw_13 = nn.Conv2d(dim, dim, kernel_size=(1, kernel_size), padding=(0, pad), stride=1, groups=dim)
++        self.dw_31 = nn.Conv2d(dim, dim, kernel_size=(kernel_size, 1), padding=(pad, 0), stride=1, groups=dim)
++        self.dw_33 = nn.Conv2d(dim, dim, kernel_size=kernel_size, padding=pad, stride=1, groups=dim)
++        self.dw_11 = nn.Conv2d(dim, dim, kernel_size=1, padding=0, stride=1, groups=dim)
++        self.act = nn.ReLU()
++
++        # Spatial channel attention (SCA)
++        self.conv = nn.Conv2d(dim, dim, kernel_size=1, padding=0, stride=1, groups=1, bias=True)
++        self.pool = nn.AdaptiveAvgPool2d((1, 1))
++
++        # Frequency channel attention (FCA)
++        self.fac_conv = nn.Conv2d(dim, dim, kernel_size=1, padding=0, stride=1, groups=1, bias=True)
++        self.fac_pool = nn.AdaptiveAvgPool2d((1, 1))
++        self.fgm = FGM(dim)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        orig_dtype = x.dtype
++        out = self.in_conv(x)
++
++        # Frequency channel attention (protected in FP32 for cuFFT compatibility)
++        x_att = self.fac_conv(self.fac_pool(out))
++        with torch.amp.autocast(device_type=x.device.type, enabled=False):
++            x_fft = torch.fft.fft2(out.float(), norm='backward')
++            x_fft = x_att.float() * x_fft
++            x_fca = torch.abs(torch.fft.ifft2(x_fft, dim=(-2, -1), norm='backward')).to(orig_dtype)
++
++        # Spatial channel attention + FGM
++        x_sca = self.conv(self.pool(x_fca)) * x_fca
++        x_sca = self.fgm(x_sca)
++
++        out = x + self.dw_13(out) + self.dw_31(out) + self.dw_33(out) + self.dw_11(out) + x_sca
++        out = self.act(out)
++        return self.out_conv(out)
++
++
++class CSPOmniKernel(nn.Module):
++    """Cross-Stage Partial OmniKernel fusion block used in SOEP."""
++
++    def __init__(self, dim: int, e: float = 0.25, act: str = 'silu') -> None:
++        super().__init__()
++        self.e = e
++        self.ok_channels = int(dim * e)
++        self.id_channels = dim - self.ok_channels
++        self.cv1 = ConvNormLayer(dim, dim, kernel_size=1, stride=1, act=act)
++        self.cv2 = ConvNormLayer(dim, dim, kernel_size=1, stride=1, act=act)
++        self.m = OmniKernel(self.ok_channels)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        ok_branch, identity = torch.split(self.cv1(x), [self.ok_channels, self.id_channels], dim=1)
++        return self.cv2(torch.cat((self.m(ok_branch), identity), dim=1))

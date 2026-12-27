@@ -1,0 +1,12 @@
+__include__: [
+  './rtdetr_r18_soep.yml',
+]
+
+output_dir: ./output/cotton_v2/rtdetr_r18_soep_mixed_query
+save_epochs: [10, 20, 35, 50, 65, 80]
+
+# DINO Mixed Query Selection (Zhang et al., ICLR 2023):
+# Positional reference boxes initialized from top-K encoder proposals; content queries remain learnable.
+RTDETRTransformerv2:
+  query_select_method: default
+  learn_query_content: True

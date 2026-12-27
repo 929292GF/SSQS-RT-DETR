@@ -1,0 +1,19 @@
+__include__: [
+  './rtdetr_r18_baseline.yml',
+]
+
+output_dir: ./output/cotton_v2/rtdetr_r18_soep
+save_epochs: [10, 20, 35, 50, 65, 80]
+
+PResNet:
+  return_idx: [0, 1, 2, 3]
+
+HybridEncoder:
+  use_soep: True
+  soep_s2_channels: 64
+  soep_spd_channels: 128
+  soep_t4_channels: 128
+  soep_e: 0.25
+
+RTDETRTransformerv2:
+  query_select_method: default

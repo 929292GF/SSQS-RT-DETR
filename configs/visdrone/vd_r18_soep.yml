@@ -1,0 +1,21 @@
+__include__: [
+  './vd_r18_baseline.yml',
+]
+
+output_dir: ./outputs/visdrone/vd_r18_soep_s0
+save_epochs: []
+
+PResNet:
+  return_idx: [0, 1, 2, 3]
+
+HybridEncoder:
+  use_soep: True
+  soep_s2_channels: 64
+  soep_spd_channels: 128
+  soep_t4_channels: 128
+  soep_e: 0.25
+
+RTDETRTransformerv2:
+  query_select_method: default
+  query_level_quotas: ~
+  learn_query_content: False

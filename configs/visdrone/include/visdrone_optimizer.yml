@@ -1,0 +1,42 @@
+# Unified with Cotton main protocol: AdamW + LinearWarmup(400) + CosineAnnealingLR + EMA + AMP
+# 50 epochs x 404 steps/ep (batch=16) = 20,200 gradient steps (1.91x Cotton's 10,560 steps)
+use_amp: True
+use_ema: True
+ema:
+  type: ModelEMA
+  decay: 0.9999
+  warmups: 2000
+
+epoches: 50
+clip_max_norm: 0.1
+checkpoint_freq: 999
+print_freq: 100
+sync_bn: False
+find_unused_parameters: False
+
+optimizer:
+  type: AdamW
+  params:
+    -
+      params: '^(?=.*backbone)(?=.*(?:norm|bn)).*$'
+      lr: 0.00001
+      weight_decay: 0.
+    -
+      params: '^(?=.*backbone)(?!.*(?:norm|bn)).*$'
+      lr: 0.00001
+    -
+      params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn|bias)).*$'
+      weight_decay: 0.
+
+  lr: 0.0001
+  betas: [0.9, 0.999]
+  weight_decay: 0.0001
+
+lr_scheduler:
+  type: CosineAnnealingLR
+  T_max: 49
+  eta_min: 0.000001
+
+lr_warmup_scheduler:
+  type: LinearWarmup
+  warmup_duration: 400
